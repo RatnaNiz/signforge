@@ -1,5 +1,8 @@
-import { createContext, useContext, useState, useEffect, useCallback } from "react";
+import { createContext, useContext, useState, useEffect, useCallback, useRef } from "react";
 import axios from "axios";
+
+// Set withCredentials globally so every axios call sends cookies
+axios.defaults.withCredentials = true;
 
 const AuthContext = createContext(null);
 const API = `${process.env.REACT_APP_BACKEND_URL}/api`;
@@ -16,6 +19,55 @@ function formatApiErrorDetail(detail) {
 export function AuthProvider({ children }) {
   const [user, setUser] = useState(null); // null = checking, false = not auth'd
   const [loading, setLoading] = useState(true);
+  const isRefreshing = useRef(false);
+  const failedQueue = useRef([]);
+
+  // Axios interceptor: on 401, try refreshing the token once
+  useEffect(() => {
+    const interceptor = axios.interceptors.response.use(
+      (res) => res,
+      async (error) => {
+        const originalRequest = error.config;
+        if (
+          error.response?.status === 401 &&
+          !originalRequest._retry &&
+          !originalRequest.url?.includes("/auth/login") &&
+          !originalRequest.url?.includes("/auth/register") &&
+          !originalRequest.url?.includes("/auth/refresh") &&
+          !originalRequest.url?.includes("/auth/me")
+        ) {
+          originalRequest._retry = true;
+          if (!isRefreshing.current) {
+            isRefreshing.current = true;
+            try {
+              await axios.post(`${API}/auth/refresh`);
+              isRefreshing.current = false;
+              // Retry all queued requests
+              failedQueue.current.forEach(({ resolve }) => resolve());
+              failedQueue.current = [];
+              return axios(originalRequest);
+            } catch {
+              isRefreshing.current = false;
+              failedQueue.current.forEach(({ reject }) => reject(error));
+              failedQueue.current = [];
+              setUser(false);
+              return Promise.reject(error);
+            }
+          } else {
+            // Queue this request until refresh completes
+            return new Promise((resolve, reject) => {
+              failedQueue.current.push({
+                resolve: () => resolve(axios(originalRequest)),
+                reject: () => reject(error),
+              });
+            });
+          }
+        }
+        return Promise.reject(error);
+      }
+    );
+    return () => axios.interceptors.response.eject(interceptor);
+  }, []);
 
   const checkAuth = useCallback(async () => {
     try {
